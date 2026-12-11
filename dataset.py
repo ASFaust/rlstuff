@@ -61,8 +61,10 @@ class SequenceDataset(Dataset):
         d1 = n - t       # steps from s1 to sn
         d2 = m - n       # steps from sn to sm
 
-        # reward at time t
-        r1 = R_ep[t]
+        # rewards: r1 is the sum of rewards from s1 to sn-1
+        r1 = R_ep[t:n].sum()
+        # r2 is the sum of rewards from sn to sm-1
+        r2 = R_ep[n:m].sum()
 
 
         return {
@@ -77,4 +79,5 @@ class SequenceDataset(Dataset):
             "d1" : d1,
             "d2" : d2,
             "r1" : r1,
+            "r2" : r2
         }

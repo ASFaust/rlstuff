@@ -4,11 +4,11 @@ from simpleRL import run_to_completion, make_atari_env
 import torch
 import torch.nn as nn
 from dataset import SequenceDataset
-from agent import Embedder, TransitionModel, DistanceFunction, RewardModel
+from agent import Embedder, TransitionModel, DistanceFunction, RewardModel, ValueModel
 from sklearn.metrics import roc_auc_score
 import numpy as np
 import torch.nn.functional as F
-env_id = "ALE/MontezumaRevenge-v5"
+env_id = "ALE/Pong-v5"
 env = make_atari_env(env_id, seed=42)()  # Create an environment instance
 embedding_dim = 128
 
@@ -19,7 +19,7 @@ def random_policy(obs_batch):
     B = obs_batch.shape[0]
     return torch.randint(0, env.action_space.n, (B,), device=obs_batch.device)
 
-S, A, R, TR = run_to_completion(env_fn=lambda: env, policy=random_policy, n_runs=40, device="cpu")
+S, A, R, TR = run_to_completion(env_fn=lambda: env, policy=random_policy, n_runs=20, device="cpu")
 
 def sum_rewards(rewards):
     return sum(sum(ep_rewards) for ep_rewards in rewards)
@@ -34,8 +34,9 @@ emb = Embedder(env.observation_space.shape,embedding_dim).to("cuda")
 dist = DistanceFunction(embedding_dim).to("cuda")
 transition = TransitionModel(env.action_space.n, embedding_dim).to("cuda")
 reward_model = RewardModel(embedding_dim).to("cuda")
+value_model = ValueModel(embedding_dim).to("cuda")
 
-all_params = list(emb.parameters()) + list(dist.parameters()) + list(transition.parameters()) + list(reward_model.parameters())
+all_params = list(emb.parameters()) + list(dist.parameters()) + list(transition.parameters()) + list(reward_model.parameters()) + list(value_model.parameters())
 opt = torch.optim.Adam(all_params, lr=1e-4)
 
 ma_emb_mean = 0.0
@@ -50,20 +51,8 @@ ma_dist_pred_max = 0.0
 ma_direct_loss = 0.0
 ma_reward_loss = 0.0
 ma_diff_minmax = 0.0
-
-"""
-        return {
-            "s1": s1,
-            "s2": s2,
-            "sn": sn,
-            "sm": sm,
-            "a1": a1,
-            "d1" : d1,
-            "d2" : d2,
-            "r1" : r1,
-        }
-
-"""
+ma_rew_max = 0.0
+ma_rew_min = 0.0
 
 mse_loss = nn.MSELoss()
 ce_loss = nn.CrossEntropyLoss()
@@ -104,6 +93,7 @@ for i in range(n_epochs):
         d1 = batch["d1"].to("cuda", non_blocking=True).float()
         d2 = batch["d2"].to("cuda", non_blocking=True).float()
         r1 = batch["r1"].to("cuda", non_blocking=True).float()
+        r2 = batch["r2"].to("cuda", non_blocking=True).float()
         e1 = emb(s1)
         e2 = emb(s2)
         e3 = emb(s3)
@@ -116,8 +106,26 @@ for i in range(n_epochs):
 
         ma_trans_loss = transition_loss.item() * 0.05 + ma_trans_loss * 0.95
 
-        r1_pred = reward_model(e1).squeeze(-1)
-        reward_loss = mse_loss(r1_pred, r1)
+        pr1_min, pr1_max = reward_model(e1, en)
+        pr2_min, pr2_max = reward_model(en, em)
+        pr_tot_min, pr_tot_max = reward_model(e1, em)
+
+        ma_rew_min = pr_tot_min.mean().item() * 0.05 + ma_rew_min * 0.95
+        ma_rew_max = pr_tot_max.mean().item() * 0.05 + ma_rew_max * 0.95
+
+        reward_triangle_min = (pr_tot_min - (pr1_min + pr2_min)).clamp(min=0.0).mean()
+        reward_triangle_max = ((pr1_max + pr2_max) - pr_tot_max).clamp(min=0.0).mean()
+        reward_triangle_loss = reward_triangle_min + reward_triangle_max
+
+        with torch.no_grad():
+            target_r_tot_min = torch.min(pr_tot_min + eps, torch.min((pr1_min + pr2_min) * 0.7 + (r1 + r2) * 0.3, r1 + r2))
+            target_r_tot_max = torch.max(pr_tot_max - eps, torch.max((pr1_max + pr2_max) * 0.7 + (r1 + r2) * 0.3, r1 + r2))
+
+        reward_loss = linear_loss(pr_tot_min, target_r_tot_min) + linear_loss(pr_tot_max, target_r_tot_max) + reward_triangle_loss
+
+        #also make sure that min is smaller than max
+        reward_loss += (pr_tot_min - pr_tot_max).clamp(min=0.0).pow(2).mean()
+
         ma_reward_loss = reward_loss.item() * 0.05 + ma_reward_loss * 0.95
 
         pd1_min, pd1_max = dist(e1, en)
@@ -140,10 +148,8 @@ for i in range(n_epochs):
         ma_triangle_loss = triangle_loss.item() * 0.05 + ma_triangle_loss * 0.95
 
         with torch.no_grad():
-            twos = torch.ones_like(d1)
-            hundred = 50 * twos
-            target_tot_min = torch.min(pd_tot_min + eps, torch.min((pd1_min + pd2_min) * 0.9 + (d1 + d2) * 0.1, d1 + d2))
-            target_tot_max = torch.max(pd_tot_max - eps, torch.max((pd1_max + pd2_max) * 0.9 + (d1 + d2) * 0.1, d1 + d2))
+            target_tot_min = torch.min(pd_tot_min + eps, torch.min((pd1_min + pd2_min) * 0.7 + (d1 + d2) * 0.3, d1 + d2))
+            target_tot_max = torch.max(pd_tot_max - eps, torch.max((pd1_max + pd2_max) * 0.7 + (d1 + d2) * 0.3, d1 + d2))
 
         loss_dist = linear_loss(pd_tot_min, target_tot_min) + linear_loss(pd_tot_max, target_tot_max)
 
@@ -158,6 +164,13 @@ for i in range(n_epochs):
         #this loss forces the min to be smaller than the max
         loss_diff_minmax = (pd_tot_min - pd_tot_max).clamp(min=0.0).pow(2).mean()
 
+        #value model:
+        #v(s,d(s,sm))) = r(s,sm)/d(s,sm)
+        #both for min and max
+        #this gives us
+        #for min: guarantee "at least so much rewards per step for the next d steps"
+        #for max: "no more than so many rewards per step for the next d steps"
+
         loss = loss_dist  + loss_direct + transition_loss * 0.01 + reward_loss + triangle_loss + loss_diff_minmax
 
         loss.backward()
@@ -171,10 +184,10 @@ for i in range(n_epochs):
             f"Distance: {ma_dist_loss:0.4f} "
             f"Triangle: {ma_triangle_loss:0.4f} "
             f"Direct: {ma_direct_loss:0.4f} "
-            f"Transition: {ma_trans_loss:0.4f} "
-            f"Reward: {ma_reward_loss:0.4f} "
-            f"DiffMinMax: {ma_diff_minmax:0.4f} "
-            f"Dist Pred: {ma_dist_pred_min:0.2f}-{ma_dist_pred_max:0.2f}\r",
+            f"Trans: {ma_trans_loss:0.4f} "
+            f"Rew Loss: {ma_reward_loss:0.4f} "
+            f"Rew: {ma_rew_min:0.2f} {ma_rew_max:0.2f} "
+            f"Dist Pred: {ma_dist_pred_min:0.2f} {ma_dist_pred_max:0.2f}\r",
             end="",
             flush=True
         )
@@ -190,6 +203,7 @@ torch.save({
     'embedder_state_dict': emb.state_dict(),
     'distance_state_dict': dist.state_dict(),
     'transition_model_state_dict': transition.state_dict(),
+    'reward_model_state_dict': reward_model.state_dict()
 }, "model.pth")
 
 import torch
