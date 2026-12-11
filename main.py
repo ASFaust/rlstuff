@@ -1,134 +1,232 @@
-from simpleRL import run_to_completion, make_atari_env
-
-
 import torch
 import torch.nn as nn
-from dataset import ZippedDataset, ReachabilityDataset, RewardDataset
-from agent import Embedder, Evaluator, TransitionModel, SimpleTransitionModel, RewardPredictor
-from sklearn.metrics import roc_auc_score
+import torch.optim as optim
+from torch.utils.data import DataLoader
+import networkx as nx
 import numpy as np
-import torch.nn.functional as F
-env_id = "ALE/Pong-v5"
-env = make_atari_env(env_id, seed=42)()  # Create an environment instance
-embedding_dim = 128
+import matplotlib.pyplot as plt
 
-print("Observation space:", env.observation_space)
-print("Action space:", env.action_space)
+# ===================== Graph utils =====================
 
-def random_policy(obs_batch):
-    B = obs_batch.shape[0]
-    return torch.randint(0, env.action_space.n, (B,), device=obs_batch.device)
+def make_random_digraph(num_nodes=20, edge_prob=0.1, seed=0):
+    rng = np.random.default_rng(seed)
+    while True:
+        G = nx.DiGraph()
+        G.add_nodes_from(range(num_nodes))
+        for i in range(num_nodes):
+            for j in range(num_nodes):
+                if rng.random() < edge_prob:
+                    G.add_edge(i, j)
 
-S, A, R, TR = run_to_completion(env_fn=lambda: env, policy=random_policy, n_runs=20, device="cpu")
+        # ensure all nodes are reachable from root=0
+        reachable = nx.descendants(G, 0) | {0}
+        if len(reachable) == num_nodes:
+            return G
 
-def sum_rewards(rewards):
-    return sum(sum(ep_rewards) for ep_rewards in rewards)
+def compute_shortest_paths(G):
+    return dict(nx.all_pairs_shortest_path_length(G))
 
-print("Total rewards over random policy:", sum_rewards(R))
+def shortest_revisitation_lengths(G, shortest_paths):
+    revisitation = {}
+    for u in G.nodes:
+        if G.has_edge(u, u):  # self-loop
+            revisitation[u] = 1
+        else:
+            best = np.inf
+            for v in G.successors(u):
+                if u in shortest_paths[v]:
+                    best = min(best, 1 + shortest_paths[v][u])
+            revisitation[u] = best
+    return revisitation
 
-reward_datamodule = RewardDataset(S, R, device="cuda")
-reachability_datamodule = ReachabilityDataset(S, A, device="cuda")
-datamodule = ZippedDataset(reward_datamodule, reachability_datamodule)
+def sample_trajectory(G, max_len=100, seed=None):
+    rng = np.random.default_rng(seed)
+    traj = [0]  # always start at node 0
+    for _ in range(max_len - 1):
+        cur = traj[-1]
+        neighbors = list(G.successors(cur))
+        if not neighbors:
+            break
+        nxt = rng.choice(neighbors)
+        traj.append(nxt)
+    return traj
 
-print("Dataset size (number of (state, action) pairs):", len(datamodule))
+# ===================== Dataset =====================
 
-emb = Embedder(env.observation_space.shape,embedding_dim).to("cuda")
-eval = Evaluator(embedding_dim).to("cuda")
-transition_model = TransitionModel(env.action_space.n, embedding_dim).to("cuda")
-simple_tm = SimpleTransitionModel(embedding_dim).to("cuda")
-reward_predictor = RewardPredictor(embedding_dim).to("cuda")
+class TripleDataset(torch.utils.data.Dataset):
+    def __init__(self, trajectories, shortest_paths, revisitation_lengths,
+                 num_samples=10000, rng=None):
+        self.rng = np.random.default_rng(rng)
+        self.samples = []
+        for traj in trajectories:
+            L = len(traj)
+            if L < 3:
+                continue
+            for _ in range(num_samples // len(trajectories)):
+                i = self.rng.integers(0, L - 2)
+                j = self.rng.integers(i + 1, L - 1)
+                k = self.rng.integers(j + 1, L)
+                s1, s2, s3 = traj[i], traj[j], traj[k]
+                s1t = traj[i+1]
+                d1 = j - i
+                d2 = k - j
 
-all_params = list(emb.parameters()) + list(eval.parameters()) + list(transition_model.parameters()) + list(simple_tm.parameters()) + list(reward_predictor.parameters())
-opt = torch.optim.Adam(all_params, lr=1e-4)
+                if s1 == s3:
+                    ground_truth = revisitation_lengths[s1]
+                else:
+                    ground_truth = shortest_paths[s1].get(s3, np.inf)
 
-ma_emb_loss = 0.0
-ma_trans_loss = 0.0
-ma_trans_simple_loss = 0.0
-ma_emb_mean = 0.0
-ma_emb_var = 0.0
-ma_reward_loss = 0.0
+                self.samples.append((s1, s1t, s2, s3, d1, d2, ground_truth))
 
-mse_loss = nn.MSELoss()
-bce_loss = nn.BCEWithLogitsLoss()
+    def __len__(self):
+        return len(self.samples)
 
-for i in range(100):
-    dataloader = torch.utils.data.DataLoader(datamodule, batch_size=512, shuffle=True)
+    def __getitem__(self, idx):
+        s1, s1t, s2, s3, d1, d2, ground_truth = self.samples[idx]
+        return {
+            "s1": torch.tensor(s1, dtype=torch.long),
+            "s1t": torch.tensor(s1t, dtype=torch.long),
+            "s2": torch.tensor(s2, dtype=torch.long),
+            "s3": torch.tensor(s3, dtype=torch.long),
+            "d1": torch.tensor(d1, dtype=torch.long),
+            "d2": torch.tensor(d2, dtype=torch.long),
+            "ground_truth": torch.tensor(ground_truth, dtype=torch.float),
+        }
 
-    all_labels = []
-    all_probs = []
-    for reward_batch,reachability_batch in dataloader:
-        opt.zero_grad()
+# ===================== Model =====================
 
-        reward_state = reward_batch["state"].to("cuda")
-        rewards = reward_batch["reward"].to("cuda")
-        reward_emb = emb(reward_state)
-        reward_pred = reward_predictor(reward_emb).squeeze(-1)
-        reward_loss = mse_loss(reward_pred, rewards)
+class DistanceModel(nn.Module):
+    def __init__(self, num_nodes, emb_dim=32, hidden_dim=64):
+        super().__init__()
+        self.emb = nn.Embedding(num_nodes, emb_dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(2 * emb_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1),
+            nn.Softplus()
+        )
 
-        reach_states = reachability_batch["state"].to("cuda")
-        next_states = reachability_batch["next_state"].to("cuda")
-        actions = reachability_batch["action"].to("cuda")
+    def forward(self, s):
+        return self.emb(s)
 
-        comp_state = reachability_batch["compare_state"].to("cuda")
-        labels = reachability_batch["label"].to("cuda")
+    def dist(self, e1, e2):
+        pair = torch.cat([e1, e2], dim=-1)
+        return self.mlp(pair).squeeze(-1)
 
-        emb_out = emb(reach_states)
+# ===================== Loss =====================
 
-        emb_next = emb(next_states)
-        emb_comp = emb(comp_state)
+def balloon_loss(model, batch, eps=0.2):
+    e1 = model(batch["s1"])
+    e1t = model(batch["s1t"])
+    e2 = model(batch["s2"])
+    e3 = model(batch["s3"])
 
-        eval_out = eval(emb_comp, emb_out)
-        emb_loss = bce_loss(eval_out, labels)
+    d1 = batch["d1"].float()
+    d2 = batch["d2"].float()
+    gt = batch["ground_truth"]
 
-        emb_trans = transition_model(emb_out, actions)
+    d13 = model.dist(e1, e3)
+    d12 = model.dist(e1, e2)
+    d23 = model.dist(e2, e3)
 
-        trans_loss = mse_loss(emb_trans, emb_next)
-        trans_simple_loss = mse_loss(simple_tm(emb_out.detach()), emb_next.detach())
+    cons = torch.min(d1, d12) + torch.min(d2, d23)  + eps
+    cons = torch.min(cons, d1 + d2) #if we have no distance estimate in here, the constraint is exact
+    target = torch.min(d13 + eps, cons).detach()
+    loss = (d13 - target) ** 2
 
-        loss = emb_loss + trans_loss + trans_simple_loss + reward_loss
-        loss.backward()
-        opt.step()
+    # anchor: one-step transitions should have distance ~1
+    d1t = model.dist(e1, e1t)
+    loss += (d1t - 1) ** 2
 
-        # moving averages
-        ma_emb_loss = 0.99 * ma_emb_loss + 0.01 * emb_loss.item() if ma_emb_loss > 0 else emb_loss.item()
-        ma_trans_loss = 0.99 * ma_trans_loss + 0.01 * trans_loss.item() if ma_trans_loss > 0 else trans_loss.item()
-        ma_trans_simple_loss = 0.99 * ma_trans_simple_loss + 0.01 * trans_simple_loss.item() if ma_trans_simple_loss > 0 else trans_simple_loss.item()
-        ma_emb_mean = 0.99 * ma_emb_mean + 0.01 * emb_out.mean().item() if ma_emb_mean > 0 else emb_out.mean().item()
-        ma_emb_var = 0.99 * ma_emb_var + 0.01 * emb_out.var().item() if ma_emb_var > 0 else emb_out.var().item()
-        ma_reward_loss = 0.99 * ma_reward_loss + 0.01 * reward_loss.item() if ma_reward_loss > 0 else reward_loss.item()
+    triangle =  torch.relu(d13 - (d12 + d23))
+    # print(triangle) <- does have some non-zero values
+    # triangle: d13 <= d12 + d23
+    loss += triangle ** 2
 
-        # store for AUC
-        probs = torch.sigmoid(eval_out).detach().cpu().numpy()
-        all_probs.append(probs)
-        all_labels.append(labels.detach().cpu().numpy())
+    return loss.mean(), d13, gt
 
-    # concatenate and compute AUC after epoch
-    all_probs = np.concatenate(all_probs)
-    all_labels = np.concatenate(all_labels)
-    auc = roc_auc_score(all_labels, all_probs)
+# ===================== Training =====================
 
-    print(
-        f"Epoch {i:03d}: "
-        f"emb_loss={ma_emb_loss:.4f}, "
-        f"trans_loss={ma_trans_loss:.4f}, "
-        f"trans_simple_loss={ma_trans_simple_loss:.4f}, "
-        f"reward_loss={ma_reward_loss:.4f}, "
-        f"emb_mean={ma_emb_mean:.4f}, "
-        f"emb_var={ma_emb_var:.4f}, "
-        f"AUC={auc:.4f}"
-    )
+def eval_and_plot(model, loader, device="cuda", epoch=0):
+    model.eval()
+    preds, gts = [], []
+    with torch.no_grad():
+        for batch in loader:
+            batch = {k: v.to(device) for k, v in batch.items()}
+            e1 = model(batch["s1"])
+            e3 = model(batch["s3"])
+            d13 = model.dist(e1, e3)
+            preds.append(d13.cpu())
+            gts.append(batch["ground_truth"].cpu())
+    preds = torch.cat(preds).numpy()
+    gts = torch.cat(gts).numpy()
 
-#save the model
-torch.save({
-    'config' : {
-        'env_id': env_id,
-        'embedding_dim': embedding_dim,
-        'n_actions': env.action_space.n,
-        'obs_shape': env.observation_space.shape,
-    },
-    'embedder_state_dict': emb.state_dict(),
-    'evaluator_state_dict': eval.state_dict(),
-    'transition_model_state_dict': transition_model.state_dict(),
-    'simple_tm_state_dict': simple_tm.state_dict(),
-    'reward_predictor_state_dict': reward_predictor.state_dict(),
-}, "model.pth")
+    # Histogram: predicted vs ground truth distributions
+    plt.figure(figsize=(8,4))
+    bins = np.linspace(0, np.nanmax(gts[gts < np.inf]) + 1, 30)
+    plt.hist(gts[np.isfinite(gts)], bins=bins, alpha=0.5, label="Ground Truth")
+    plt.hist(preds, bins=bins, alpha=0.5, label="Predicted")
+    plt.xlabel("Distance")
+    plt.ylabel("Frequency")
+    #make y axis log scale
+    plt.yscale("log")
+    plt.title(f"Epoch {epoch} — Distance Distribution")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(f"hist.png")
+    plt.close()
+
+    # Histogram: absolute error distribution
+    mask = np.isfinite(gts)
+    errors = np.abs(preds[mask] - gts[mask])
+    plt.figure(figsize=(8,4))
+    bins = np.linspace(0, np.max(errors)+1, 30)
+    plt.hist(errors, bins=bins, alpha=0.7, color="red")
+    plt.xlabel("Absolute Error |pred - gt|")
+    plt.ylabel("Frequency")
+    #make y axis log scale
+    plt.yscale("log")
+    plt.title(f"Epoch {epoch} — Error Distribution")
+    plt.tight_layout()
+    plt.savefig(f"err_hist.png")
+    plt.close()
+
+    model.train()
+
+
+def train(model, loader, num_epochs=10, lr=1e-3, device="cuda"):
+    model = model.to(device)
+    opt = optim.Adam(model.parameters(), lr=lr)
+
+    for epoch in range(num_epochs):
+        total_loss, total_mae, count = 0.0, 0.0, 0
+        for batch in loader:
+            batch = {k: v.to(device) for k, v in batch.items()}
+            opt.zero_grad()
+            loss, d13_pred, gt = balloon_loss(model, batch, eps = (1.0 - epoch / num_epochs) * 0.5 + 0.001)
+            loss.backward()
+            opt.step()
+
+            total_loss += loss.item() * batch["s1"].size(0)
+            err = torch.abs(d13_pred - gt).mean().item()
+            total_mae += err * batch["s1"].size(0)
+            count += batch["s1"].size(0)
+
+        print(f"Epoch {epoch:02d} | Loss {total_loss/count:.4f} | MAE {total_mae/count:.4f}")
+        eval_and_plot(model, loader, device=device, epoch=epoch)
+
+# ===================== Run Example =====================
+
+if __name__ == "__main__":
+    G = make_random_digraph(num_nodes=30, edge_prob=0.05, seed=42)
+    shortest_paths = compute_shortest_paths(G)
+    revisitation_lengths = shortest_revisitation_lengths(G, shortest_paths)
+
+    trajectories = [sample_trajectory(G, max_len=100, seed=i) for i in range(200)]
+    dataset = TripleDataset(trajectories, shortest_paths, revisitation_lengths, num_samples=5000)
+    loader = DataLoader(dataset, batch_size=64, shuffle=True)
+
+    model = DistanceModel(num_nodes=30, emb_dim=16, hidden_dim=128)
+    train(model, loader, num_epochs=100, lr=1e-3, device="cuda" if torch.cuda.is_available() else "cpu")
